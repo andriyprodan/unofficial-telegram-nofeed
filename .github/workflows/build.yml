@@ -1,0 +1,98 @@
+name: Зібрати APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  APP_NAME: NoFeed
+  APP_PACKAGE: ua.nofeed.app
+  APP_ABI: arm64-v8a
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - name: Перевірити секрети
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          missing=0
+          for name in TG_API_ID TG_API_HASH KEYSTORE_BASE64 KEYSTORE_PASSWORD; do
+            if [ -z "${!name}" ]; then echo "::error::Додайте секрет $name (Settings → Secrets and variables → Actions)"; missing=1; fi
+          done
+          exit $missing
+
+      - uses: actions/checkout@v7
+
+      - name: Звільнити місце й додати пам'яті
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo fallocate -l 8G /swap.extra && sudo chmod 600 /swap.extra && sudo mkswap /swap.extra && sudo swapon /swap.extra
+          df -h / && free -h
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Встановити Android SDK, NDK і ccache
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1" > /dev/null
+          sudo apt-get update -qq && sudo apt-get install -y -qq ccache
+
+      - name: Завантажити офіційний код Telegram
+        run: |
+          git init -q telegram && cd telegram
+          git remote add origin https://github.com/DrKLO/Telegram.git
+          git fetch -q --depth 1 origin "$(cat ../upstream.txt)"
+          git checkout -q FETCH_HEAD
+          git submodule update --init --recursive --depth 1 --jobs 4
+
+      - name: Прибрати канали
+        run: |
+          git -C telegram apply --verbose ../patches/no-channels.patch
+          cp -R overlay/. telegram/
+
+      - name: Підставити назву, ключі й підпис
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: python3 configure.py telegram
+
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ github.run_id }}
+          restore-keys: ccache-
+
+      - name: Зібрати
+        working-directory: telegram
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+          CCACHE_MAXSIZE: 4G
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace :TMessagesProj_App:assembleAfatRelease
+
+      - name: Перевірити підпис
+        run: |
+          apk=$(find telegram/TMessagesProj_App/build/outputs/apk -name '*.apk' | head -1)
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk"
+          mkdir out && cp "$apk" out/nofeed.apk && ls -lh out
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nofeed-apk
+          path: out/nofeed.apk
+          retention-days: 14

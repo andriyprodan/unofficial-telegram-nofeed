@@ -1,0 +1,1016 @@
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java b/TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java
+index 1857c28..f1fbe23 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java
+@@ -392,6 +392,10 @@ public class ApplicationLoader extends Application {
+ 
+     public static void startPushService() {
+         SharedPreferences preferences = MessagesController.getGlobalNotificationsSettings();
++        if (!preferences.contains("pushService")) {
++            // [NO-CHANNELS] an own build has no Google push of its own: messages come over the app's connection
++            preferences.edit().putBoolean("pushService", true).putBoolean("pushConnection", true).apply();
++        }
+         boolean enabled;
+         if (preferences.contains("pushService")) {
+             enabled = preferences.getBoolean("pushService", true);
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java b/TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
+index c4a3632..f156476 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java
+@@ -22,7 +22,7 @@ public class BuildVars {
+     public static boolean LOGS_ENABLED = BuildConfig.DEBUG_VERSION;
+     public static boolean DEBUG_PRIVATE_VERSION = BuildConfig.DEBUG_PRIVATE_VERSION;
+     public static boolean USE_CLOUD_STRINGS = true;
+-    public static boolean CHECK_UPDATES = true;
++    public static boolean CHECK_UPDATES = false;
+     public static boolean NO_SCOPED_STORAGE = Build.VERSION.SDK_INT <= 29;
+     public static String BUILD_VERSION_STRING = BuildConfig.BUILD_VERSION_STRING;
+ 
+@@ -30,7 +30,7 @@ public class BuildVars {
+     public static String APP_HASH = "014b35b6184100b085b0d0572f9b5103";
+ 
+     // SafetyNet key for Google Identity SDK, set it to empty to disable
+-    public static String SAFETYNET_KEY = "AIzaSyDqt8P-7F7CPCseMkOiVRgb1LY8RN1bvH8";
++    public static String SAFETYNET_KEY = "";
+     public static String PLAYSTORE_APP_URL = "https://play.google.com/store/apps/details?id=org.telegram.messenger";
+     public static String HUAWEI_STORE_URL = "https://appgallery.huawei.com/app/C101184875";
+     public static String GOOGLE_AUTH_CLIENT_ID = "760348033671-81kmi3pi84p11ub8hp9a1funsv0rn2p9.apps.googleusercontent.com";
+@@ -38,11 +38,11 @@ public class BuildVars {
+     public static String HUAWEI_APP_ID = "101184875";
+ 
+     // You can use this flag to disable Google Play Billing (If you're making fork and want it to be in Google Play)
+-    public static boolean IS_BILLING_UNAVAILABLE = false;
++    public static boolean IS_BILLING_UNAVAILABLE = true;
+ 
+     // works only on official app ids, disable on your forks
+-    public static boolean SUPPORTS_PASSKEYS = true;
+-    public static boolean SUPPORTS_FPNV = true;
++    public static boolean SUPPORTS_PASSKEYS = false;
++    public static boolean SUPPORTS_FPNV = false;
+ 
+     static {
+         if (ApplicationLoader.applicationContext != null) {
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/HashtagSearchController.java b/TMessagesProj/src/main/java/org/telegram/messenger/HashtagSearchController.java
+index 979ad8b..90dbc8d 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/HashtagSearchController.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/HashtagSearchController.java
+@@ -240,6 +240,9 @@ public class HashtagSearchController {
+                 TLGen_messages_Messages messages = (TLGen_messages_Messages) res;
+                 ArrayList<MessageObject> messageObjects = new ArrayList<>();
+                 for (TLRPC.Message msg : messages.messages) {
++                    if (NoChannels.isBlocked(currentAccount, msg, messages.chats)) {
++                        continue;
++                    }
+                     MessageObject obj = new MessageObject(currentAccount, msg, null, null, null, null, null, true, true, 0, false, false, false, searchType);
+                     if (obj.hasValidGroupId()) {
+                         obj.isPrimaryGroupMessage = true;
+@@ -271,7 +274,7 @@ public class HashtagSearchController {
+ 
+                     if (!messages.messages.isEmpty()) {
+                         TLRPC.Message lastMsg = messages.messages.get(messages.messages.size() - 1);
+-                        search.lastOffsetId = lastMsg.realId;
++                        search.lastOffsetId = lastMsg.realId != 0 ? lastMsg.realId : lastMsg.id; // [NO-CHANNELS] a skipped message has no realId
+                         search.lastOffsetPeer = lastMsg.peer_id;
+                     }
+ 
+@@ -282,6 +285,19 @@ public class HashtagSearchController {
+                     search.endReached = messages.messages.size() < limit;
+                     search.count = Math.max(messages.count, messages.messages.size());
+ 
++                    if (!messageObjects.isEmpty()) {
++                        search.emptyPagesInRow = 0;
++                    } else if (!search.endReached) {
++                        if (++search.emptyPagesInRow < NoChannels.MAX_EMPTY_PAGES) {
++                            searchHashtag(query, guid, searchType, loadIndex);
++                            return;
++                        }
++                        search.endReached = true;
++                    }
++                    if (search.endReached && search.messages.isEmpty()) {
++                        search.count = 0;
++                    }
++
+                     NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.messagesDidLoad, 0L, messageObjects.size(), messageObjects, false, 0, 0, 0, 0, 2, true, guid, loadIndex, 0, 0, ChatActivity.MODE_SEARCH);
+                     NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.hashtagSearchUpdated, guid, search.count, search.endReached, search.getMask(), search.selectedIndex, 0);
+                 });
+@@ -354,6 +370,7 @@ public class HashtagSearchController {
+         public int selectedIndex;
+         public int count;
+         public boolean endReached;
++        public int emptyPagesInRow;
+ 
+         int getMask() {
+             int mask = 0;
+@@ -377,6 +394,7 @@ public class HashtagSearchController {
+             }
+             messages.clear();
+             generatedIds.clear();
++            emptyPagesInRow = 0;
+             lastOffsetRate = 0;
+             lastOffsetId = 0;
+             lastOffsetPeer = null;
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/MediaController.java b/TMessagesProj/src/main/java/org/telegram/messenger/MediaController.java
+index 80ad3be..892db36 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/MediaController.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/MediaController.java
+@@ -2739,6 +2739,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
+                     int n = res.messages.size();
+                     int addedCount = 0;
+                     for (int i = 0; i < n; i++) {
++                        if (playlistGlobalSearchParams.dialogId == 0 && NoChannels.isBlocked(currentAccount, res.messages.get(i), res.chats)) continue;
+                         MessageObject messageObject = new MessageObject(currentAccount, res.messages.get(i), false, true);
+                         if (messageObject.isVoiceOnce()) continue;
+                         if (playlistMap.containsKey(messageObject.getId())) {
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java b/TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java
+index e16f62f..14a7e68 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java
+@@ -18610,7 +18610,7 @@ public class MessagesController extends BaseController implements NotificationCe
+                         if (chat != null) {
+                             if (dialog == null && chat instanceof TLGen_Chat_channel && !chat.left) {
+                                 Utilities.stageQueue.postRunnable(() -> getChannelDifference(update.channel_id, 1, 0, null));
+-                            } else if (ChatObject.isNotInChat(chat) && dialog != null && !isNewsOnlyDialog(dialog.id) && (promoDialog == null || promoDialog.id != dialog.id)) {
++                            } else if (ChatObject.isNotInChat(chat) && dialog != null && !(ChatObject.isChannelAndNotMegaGroup(chat) && chat.in_news) && (promoDialog == null || promoDialog.id != dialog.id)) {
+                                 deleteDialog(dialog.id, 0);
+                             }
+                             if (chat instanceof TLGen_Chat_channelForbidden || chat.kicked) {
+@@ -20702,7 +20702,7 @@ public class MessagesController extends BaseController implements NotificationCe
+                     continue;
+                 }
+ 
+-                if (ChatObject.isChatCollapsedInCommunity(currentAccount, chat)) {
++                if (ChatObject.isChatCollapsedInCommunity(currentAccount, chat) && !NoChannels.isBlocked(chat)) {
+                     final long communityId = chat.linked_community_id;
+                     dialogsCommunityLastMessageDate.put(communityId, Math.max(dialogsCommunityLastMessageDate.get(communityId), d.last_message_date));
+                     dialogsCommunityUnreadCount.put(communityId, dialogsCommunityUnreadCount.get(communityId) + getDialogUnreadCount(d));
+@@ -20867,6 +20867,9 @@ public class MessagesController extends BaseController implements NotificationCe
+         }
+         for (int a = 0, N = allDialogs.size(); a < N; a++) {
+             TLGen_Dialog d = allDialogs.get(a);
++            if (NoChannels.isBlocked(currentAccount, d.id) && (promoDialog == null || promoDialog.id != d.id)) {
++                continue; // [NO-CHANNELS] not in the pickers, the forward list and the unread count either
++            }
+             if (d instanceof TLGen_Dialog_dialog) {
+                 ArrayList<MessageObject> messageObjects = dialogMessage.get(d.id);
+                 if (messageObjects != null) {
+@@ -21035,7 +21038,7 @@ public class MessagesController extends BaseController implements NotificationCe
+             communityId = user.linked_community_id;
+         } else {
+             final TLGen_Chat chat = getChat(-dialog.id);
+-            if (chat == null) {
++            if (chat == null || NoChannels.isBlocked(chat)) {
+                 return false;
+             }
+             communityId = chat.linked_community_id;
+@@ -21053,9 +21056,9 @@ public class MessagesController extends BaseController implements NotificationCe
+         return true;
+     }
+ 
++    /** [NO-CHANNELS] Telegram keeps the channels added only to News out of the chat lists this way; here it is every channel. */
+     public boolean isNewsOnlyDialog(long dialogId) {
+-        TLGen_Chat chat = dialogId < 0 ? getChat(-dialogId) : null;
+-        return ChatObject.isChannelAndNotMegaGroup(chat) && chat.in_news;
++        return NoChannels.isBlocked(currentAccount, dialogId);
+     }
+ 
+     private void addDialogToItsFolder(int index, TLGen_Dialog dialog) {
+@@ -22218,17 +22221,7 @@ public class MessagesController extends BaseController implements NotificationCe
+ 
+     /** The news_feed app config: the News main tab offered to this user (else Contacts, and the optional Calls tab, as before it). */
+     public boolean newsFeedAllowed() {
+-        final String v = config.newsFeed.get();
+-        if (v == null) return false;
+-        switch (v) {
+-            case "premium":
+-                return getUserConfig().isPremium();
+-            case "enabled":
+-                return true;
+-            default:
+-            case "disabled":
+-                return false;
+-        }
++        return false; // [NO-CHANNELS] News is a feed of channel posts
+     }
+ 
+     /** For you's automatic translation offered to this user: with Premium, or by the feed_translations_mode_nopremium app config. */
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/MessagesStorage.java b/TMessagesProj/src/main/java/org/telegram/messenger/MessagesStorage.java
+index 09349a8..b28d42a 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/MessagesStorage.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/MessagesStorage.java
+@@ -3760,7 +3760,7 @@ public class MessagesStorage extends BaseController {
+                     if (!chatsToLoad.contains(chat.id)) {
+                         continue;
+                     }
+-                    if (chat.migrated_to instanceof TLGen_InputChannel_inputChannel || ChatObject.isNotInChat(chat) || ChatObject.isCommunity(chat)) {
++                    if (chat.migrated_to instanceof TLGen_InputChannel_inputChannel || ChatObject.isNotInChat(chat) || ChatObject.isCommunity(chat) || NoChannels.isBlocked(chat)) {
+                         dialogsWithUnread.remove(-chat.id);
+                         dialogsWithMentions.remove(-chat.id);
+                         continue;
+@@ -7255,7 +7255,7 @@ public class MessagesStorage extends BaseController {
+                     continue;
+                 }
+ 
+-                if (chat.migrated_to instanceof TLGen_InputChannel_inputChannel || ChatObject.isNotInChat(chat) || ChatObject.isCommunity(chat)) {
++                if (chat.migrated_to instanceof TLGen_InputChannel_inputChannel || ChatObject.isNotInChat(chat) || ChatObject.isCommunity(chat) || NoChannels.isBlocked(chat)) {
+                     continue;
+                 }
+                 boolean muted = getMessagesController().isDialogMuted(-chat.id, 0, chat);
+@@ -11254,12 +11254,15 @@ public class MessagesStorage extends BaseController {
+                 cursor = null;
+                 if (!edit && dids.isEmpty()) {
+                     if (type == EditWidgetActivity.TYPE_CHATS) {
+-                        cursor = database.queryFinalized("SELECT did FROM dialogs WHERE folder_id = 0 ORDER BY pinned DESC, date DESC LIMIT 0,10");
++                        cursor = database.queryFinalized("SELECT did FROM dialogs WHERE folder_id = 0 ORDER BY pinned DESC, date DESC LIMIT 0,100");
+                         while (cursor.next()) {
+                             long dialogId = cursor.longValue(0);
+-                            if (DialogObject.isFolderDialogId(dialogId)) {
++                            if (DialogObject.isFolderDialogId(dialogId) || DialogObject.isChatDialog(dialogId) && NoChannels.isBlocked(getChat(-dialogId))) {
+                                 continue;
+                             }
++                            if (dids.size() >= 10) {
++                                break;
++                            }
+                             dids.add(dialogId);
+                             if (users != null && chats != null) {
+                                 if (DialogObject.isUserDialog(dialogId)) {
+@@ -11351,7 +11354,7 @@ public class MessagesStorage extends BaseController {
+                 }
+                 if (dids.isEmpty()) {
+                     add = true;
+-                    cursor = database.queryFinalized("SELECT d.did, d.last_mid, d.unread_count, d.date, m.data, m.read_state, m.mid, m.send_state, m.date FROM dialogs as d LEFT JOIN messages_v2 as m ON d.last_mid = m.mid AND d.did = m.uid WHERE d.folder_id = 0 ORDER BY d.pinned DESC, d.date DESC LIMIT 0,10");
++                    cursor = database.queryFinalized("SELECT d.did, d.last_mid, d.unread_count, d.date, m.data, m.read_state, m.mid, m.send_state, m.date FROM dialogs as d LEFT JOIN messages_v2 as m ON d.last_mid = m.mid AND d.did = m.uid WHERE d.folder_id = 0 ORDER BY d.pinned DESC, d.date DESC LIMIT 0,100");
+                 } else {
+                     cursor = database.queryFinalized(String.format(Locale.US, "SELECT d.did, d.last_mid, d.unread_count, d.date, m.data, m.read_state, m.mid, m.send_state, m.date FROM dialogs as d LEFT JOIN messages_v2 as m ON d.last_mid = m.mid AND d.did = m.uid WHERE d.did IN(%s)", TextUtils.join(",", dids)));
+                 }
+@@ -11361,6 +11364,12 @@ public class MessagesStorage extends BaseController {
+                         continue;
+                     }
+                     if (add) {
++                        if (DialogObject.isChatDialog(dialogId) && NoChannels.isBlocked(getChat(-dialogId))) {
++                            continue;
++                        }
++                        if (dids.size() >= 10) {
++                            break;
++                        }
+                         dids.add(dialogId);
+                     }
+                     TLGen_Dialog dialog = new TLGen_Dialog_dialog();
+@@ -19907,7 +19916,7 @@ public class MessagesStorage extends BaseController {
+                                 if (dialogsType == DialogsActivity.DIALOGS_TYPE_BOT_REQUEST_PEER && (onlyDialogIds == null || !onlyDialogIds.contains(-chat.id))) {
+                                     continue;
+                                 }
+-                                if (dialogsType == DialogsActivity.DIALOGS_TYPE_GROUPS_ONLY && ChatObject.isChannelAndNotMegaGroup(chat)) {
++                                if (NoChannels.isBlocked(chat) || dialogsType == DialogsActivity.DIALOGS_TYPE_GROUPS_ONLY && ChatObject.isChannelAndNotMegaGroup(chat)) {
+                                     continue;
+                                 }
+                                 if (dialogsType == DialogsActivity.DIALOGS_TYPE_CHANNELS_ONLY && !ChatObject.isChannelAndNotMegaGroup(chat)) {
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/NoChannels.java b/TMessagesProj/src/main/java/org/telegram/messenger/NoChannels.java
+new file mode 100644
+index 0000000..7bec06a
+--- /dev/null
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/NoChannels.java
+@@ -0,0 +1,119 @@
++package org.telegram.messenger;
++
++import android.widget.Toast;
++
++import org.telegram.tgnet.TLMethod;
++import org.telegram.tgnet.TLObject;
++import org.telegram.tgnet.TLRPC;
++import org.telegram.tlgen.TLGen_Chat;
++import org.telegram.tlgen.TLGen_ChatInvite;
++import org.telegram.tlgen.TLGen_SponsoredPeer;
++import org.telegram.tlgen.TLGen_messages_Chats_chats;
++import org.telegram.tlgen.TLGen_messages_Messages_messages;
++import org.telegram.tlgen.TLGen_stories_FoundStories;
++import org.telegram.tlgen.TLMethod_channels_getChannelRecommendations;
++import org.telegram.tlgen.TLMethod_channels_searchPosts;
++import org.telegram.tlgen.TLMethod_stories_searchPosts;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * The one place that decides what counts as a channel and is therefore not available in this client.
++ *
++ * Blocked: broadcast channels and "broadcast groups" (gigagroups), where only admins write.
++ * Allowed: private chats, bots, secret chats, basic groups, supergroups, forums, communities and the direct
++ * messages of a channel (monoforums), which are a private conversation with its admins.
++ */
++public final class NoChannels {
++
++    /** Pages of search results with nothing but channels that are skipped in a row before the search gives up. */
++    public static final int MAX_EMPTY_PAGES = 10;
++
++    /** New channels can't be created: nobody could open them here. */
++    public static final boolean CREATION_DISABLED = true;
++
++    private static long lastNoticeTime;
++
++    private NoChannels() {}
++
++    public static boolean isBlocked(TLGen_Chat chat) {
++        if (chat == null || !ChatObject.isChannel(chat) || ChatObject.isCommunity(chat) || chat.monoforum) {
++            return false;
++        }
++        return !chat.megagroup || chat.gigagroup;
++    }
++
++    public static boolean isBlocked(int currentAccount, long dialogId) {
++        return DialogObject.isChatDialog(dialogId) && isBlocked(MessagesController.getInstance(currentAccount).getChat(-dialogId));
++    }
++
++    public static boolean isBlocked(TLGen_ChatInvite invite) {
++        if (invite == null) {
++            return false;
++        }
++        if (invite.chat != null) {
++            return isBlocked(invite.chat);
++        }
++        return invite.channel && !invite.megagroup;
++    }
++
++    public static boolean isBlocked(int currentAccount, TLGen_SponsoredPeer sponsoredPeer) {
++        return sponsoredPeer != null && isBlocked(currentAccount, DialogObject.getPeerDialogId(sponsoredPeer.peer));
++    }
++
++    /** A message of a server response, whose chats may be not in MessagesController yet. */
++    public static boolean isBlocked(int currentAccount, TLRPC.Message message, List<TLGen_Chat> chats) {
++        if (message == null || message.peer_id == null || message.peer_id.channel_id == 0) {
++            return false;
++        }
++        final long chatId = message.peer_id.channel_id;
++        if (chats != null) {
++            for (int i = 0; i < chats.size(); i++) {
++                final TLGen_Chat chat = chats.get(i);
++                if (chat != null && chat.id == chatId) {
++                    return isBlocked(chat);
++                }
++            }
++        }
++        return isBlocked(currentAccount, -chatId);
++    }
++
++    public static ArrayList<TLGen_SponsoredPeer> filterSponsored(int currentAccount, List<TLGen_SponsoredPeer> peers) {
++        final ArrayList<TLGen_SponsoredPeer> result = new ArrayList<>();
++        for (int i = 0; i < peers.size(); i++) {
++            if (!isBlocked(currentAccount, peers.get(i))) {
++                result.add(peers.get(i));
++            }
++        }
++        return result;
++    }
++
++    /**
++     * Requests that exist only to discover channels never leave the phone: they are answered with an empty result.
++     * @return the answer, or null when the request has to be sent as usual
++     */
++    public static TLObject getLocalResponse(TLMethod<?> request) {
++        if (request instanceof TLMethod_channels_searchPosts) {
++            return new TLGen_messages_Messages_messages();
++        } else if (request instanceof TLMethod_channels_getChannelRecommendations) {
++            return new TLGen_messages_Chats_chats();
++        } else if (request instanceof TLMethod_stories_searchPosts && ((TLMethod_stories_searchPosts) request).area == null) {
++            return new TLGen_stories_FoundStories();
++        }
++        return null;
++    }
++
++    /** Tells why nothing opened. Safe to call from any thread. */
++    public static void showNotice() {
++        AndroidUtilities.runOnUIThread(() -> {
++            final long now = System.currentTimeMillis();
++            if (now - lastNoticeTime < 1500 || ApplicationLoader.applicationContext == null) {
++                return;
++            }
++            lastNoticeTime = now;
++            final boolean ukrainian = "uk".equals(LocaleController.getInstance().getCurrentLocale().getLanguage());
++            Toast.makeText(ApplicationLoader.applicationContext, ukrainian ? "Канали в цьому застосунку вимкнено" : "Channels are turned off in this app", Toast.LENGTH_SHORT).show();
++        });
++    }
++}
+diff --git a/TMessagesProj/src/main/java/org/telegram/messenger/NotificationsController.java b/TMessagesProj/src/main/java/org/telegram/messenger/NotificationsController.java
+index db65f4c..cd12b73 100644
+--- a/TMessagesProj/src/main/java/org/telegram/messenger/NotificationsController.java
++++ b/TMessagesProj/src/main/java/org/telegram/messenger/NotificationsController.java
+@@ -1139,6 +1139,9 @@ public class NotificationsController extends BaseController implements Notificat
+ 
+             for (int a = 0; a < messageObjects.size(); a++) {
+                 MessageObject messageObject = messageObjects.get(a);
++                if (messageObject.isFcmMessage() && messageObject.localChannel || NoChannels.isBlocked(currentAccount, messageObject.getDialogId())) {
++                    continue; // [NO-CHANNELS]
++                }
+                 if (messageObject.messageOwner != null && (messageObject.isImportedForward() ||
+                         messageObject.messageOwner.action instanceof TLGen_MessageAction_messageActionSetMessagesTTL ||
+                         messageObject.messageOwner.silent && (messageObject.messageOwner.action instanceof TLGen_MessageAction_messageActionContactSignUp || messageObject.messageOwner.action instanceof TLRPC.TL_messageActionUserJoined)) ||
+@@ -1812,7 +1815,7 @@ public class NotificationsController extends BaseController implements Notificat
+                             TLGen_Dialog dialog = dialogs.get(i);
+                             if (dialog != null && DialogObject.isChatDialog(dialog.id)) {
+                                 TLGen_Chat chat = getMessagesController().getChat(-dialog.id);
+-                                if (ChatObject.isNotInChat(chat) || ChatObject.isCommunity(chat)) {
++                                if (ChatObject.isNotInChat(chat) || ChatObject.isCommunity(chat) || NoChannels.isBlocked(chat)) {
+                                     continue;
+                                 }
+                             }
+@@ -1833,7 +1836,7 @@ public class NotificationsController extends BaseController implements Notificat
+                             TLGen_Dialog dialog = MessagesController.getInstance(a).allDialogs.get(i);
+                             if (DialogObject.isChatDialog(dialog.id)) {
+                                 TLGen_Chat chat = getMessagesController().getChat(-dialog.id);
+-                                if (ChatObject.isNotInChat(chat) || ChatObject.isCommunity(chat)) {
++                                if (ChatObject.isNotInChat(chat) || ChatObject.isCommunity(chat) || NoChannels.isBlocked(chat)) {
+                                     continue;
+                                 }
+                             }
+@@ -3330,6 +3333,9 @@ public class NotificationsController extends BaseController implements Notificat
+     }
+ 
+     private int getNotifyOverride(SharedPreferences preferences, long dialog_id, long topicId) {
++        if (NoChannels.isBlocked(currentAccount, dialog_id)) {
++            return 2; // [NO-CHANNELS] always muted
++        }
+         int notifyOverride = dialogsNotificationsFacade.getProperty(NotificationsSettingsFacade.PROPERTY_NOTIFY, dialog_id, topicId, -1);
+         if (notifyOverride == 3) {
+             int muteUntil = dialogsNotificationsFacade.getProperty(NotificationsSettingsFacade.PROPERTY_NOTIFY_UNTIL, dialog_id, topicId, 0);
+diff --git a/TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java b/TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java
+index 3efcf9c..93c50a3 100644
+--- a/TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java
++++ b/TMessagesProj/src/main/java/org/telegram/tgnet/ConnectionsManager.java
+@@ -41,6 +41,7 @@ import org.telegram.messenger.FileUploadOperation;
+ import org.telegram.messenger.KeepAliveJob;
+ import org.telegram.messenger.LocaleController;
+ import org.telegram.messenger.MessagesController;
++import org.telegram.messenger.NoChannels;
+ import org.telegram.messenger.NotificationCenter;
+ import org.telegram.messenger.PushListenerController;
+ import org.telegram.messenger.SharedConfig;
+@@ -249,7 +250,7 @@ public class ConnectionsManager extends BaseController {
+         if (preferences.contains("pushConnection")) {
+             return preferences.getBoolean("pushConnection", true);
+         } else {
+-            return MessagesController.getMainSettings(UserConfig.selectedAccount).getBoolean("backgroundConnection", false);
++            return MessagesController.getMainSettings(UserConfig.selectedAccount).getBoolean("backgroundConnection", true);
+         }
+     }
+ 
+@@ -377,6 +378,18 @@ public class ConnectionsManager extends BaseController {
+         if (BuildVars.LOGS_ENABLED) {
+             FileLog.d("send request " + object + " with token = " + requestToken);
+         }
++        final TLObject localResponse = NoChannels.getLocalResponse(object); // [NO-CHANNELS]
++        if (localResponse != null) {
++            object.freeResources();
++            Utilities.stageQueue.postRunnable(() -> {
++                if (onComplete != null) {
++                    onComplete.run(localResponse, null);
++                } else if (onCompleteTimestamp != null) {
++                    onCompleteTimestamp.run(localResponse, null, System.currentTimeMillis());
++                }
++            });
++            return;
++        }
+         try {
+             NativeByteBuffer buffer = new NativeByteBuffer(object.getObjectSize());
+             object.serializeToStream(buffer);
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Adapters/DialogsSearchAdapter.java b/TMessagesProj/src/main/java/org/telegram/ui/Adapters/DialogsSearchAdapter.java
+index 872412e..10627a7 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Adapters/DialogsSearchAdapter.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Adapters/DialogsSearchAdapter.java
+@@ -42,6 +42,7 @@ import org.telegram.messenger.MediaDataController;
+ import org.telegram.messenger.MessageObject;
+ import org.telegram.messenger.MessagesController;
+ import org.telegram.messenger.MessagesStorage;
++import org.telegram.messenger.NoChannels;
+ import org.telegram.messenger.R;
+ import org.telegram.messenger.UserConfig;
+ import org.telegram.messenger.UserObject;
+@@ -150,6 +151,9 @@ public class DialogsSearchAdapter extends RecyclerListView.SelectionAdapter {
+     private int lastMessagesSearchFilterFlags;
+     private String currentMessagesQuery;
+     private int nextSearchRate;
++    // [NO-CHANNELS] the last message the server returned, shown or not: the next page starts after it
++    private TLRPC.Message lastServerMessage;
++    private int emptyPagesInRow;
+     private int lastSearchId;
+     private int lastGlobalSearchId;
+     private int lastLocalSearchId;
+@@ -561,13 +565,14 @@ public class DialogsSearchAdapter extends RecyclerListView.SelectionAdapter {
+         if (!query.equals(lastMessagesSearchString)) {
+             forceLoadingMessages = false;
+         }
+-        if (query.equals(lastMessagesSearchString) && lastMessagesSearchFilterFlags == currentMessagesFilter.flags && !searchResultMessages.isEmpty() && lastMessagesSearchId == lastSearchId) {
+-            MessageObject lastMessage = searchResultMessages.get(searchResultMessages.size() - 1);
+-            req.offset_id = lastMessage.getId();
++        if (query.equals(lastMessagesSearchString) && lastMessagesSearchFilterFlags == currentMessagesFilter.flags && lastServerMessage != null && lastMessagesSearchId == lastSearchId) {
++            req.offset_id = lastServerMessage.id;
+             req.offset_rate = nextSearchRate;
+-            long id = MessageObject.getPeerId(lastMessage.messageOwner.peer_id);
++            long id = MessageObject.getPeerId(lastServerMessage.peer_id);
+             req.offset_peer = MessagesController.getInstance(currentAccount).getInputPeer(id);
+         } else {
++            lastServerMessage = null;
++            emptyPagesInRow = 0;
+             req.offset_rate = 0;
+             req.offset_id = 0;
+             req.offset_peer = new TLGen_InputPeer_inputPeerEmpty();
+@@ -611,6 +616,7 @@ public class DialogsSearchAdapter extends RecyclerListView.SelectionAdapter {
+                 }
+             }
+             Runnable done = () -> {
++                boolean loadNextPage = false;
+                 if (currentReqId == lastReqId && (searchId <= 0 || searchId == lastSearchId)) {
+                     waitingResponseCount--;
+                     if (error == null) {
+@@ -623,6 +629,10 @@ public class DialogsSearchAdapter extends RecyclerListView.SelectionAdapter {
+                             searchResultMessages.clear();
+                         }
+                         nextSearchRate = res.next_rate;
++                        if (!res.messages.isEmpty()) {
++                            lastServerMessage = res.messages.get(res.messages.size() - 1);
++                        }
++                        boolean pageHasMessages = false;
+                         for (int a = 0; a < res.messages.size(); a++) {
+                             TLRPC.Message message = res.messages.get(a);
+                             long did = MessageObject.getDialogId(message);
+@@ -630,6 +640,10 @@ public class DialogsSearchAdapter extends RecyclerListView.SelectionAdapter {
+                             if (maxId != 0 && message.id <= maxId) {
+                                 continue;
+                             }
++                            if (NoChannels.isBlocked(currentAccount, message, res.chats)) {
++                                continue;
++                            }
++                            pageHasMessages = true;
+                             MessageObject msg = messageObjects.get(a);
+                             if (!searchForumResultMessages.isEmpty()) {
+                                 boolean foundDuplicate = false;
+@@ -654,6 +668,16 @@ public class DialogsSearchAdapter extends RecyclerListView.SelectionAdapter {
+                         }
+                         searchWas = true;
+                         messagesSearchEndReached = res.messages.size() != 20;
++                        if (pageHasMessages) {
++                            emptyPagesInRow = 0;
++                        } else if (!messagesSearchEndReached) {
++                            if (++emptyPagesInRow < NoChannels.MAX_EMPTY_PAGES) {
++                                loadNextPage = true;
++                                waitingResponseCount++;
++                            } else {
++                                messagesSearchEndReached = true;
++                            }
++                        }
+                         if (searchId > 0) {
+                             lastMessagesSearchId = searchId;
+                             if (lastLocalSearchId != searchId) {
+@@ -678,6 +702,9 @@ public class DialogsSearchAdapter extends RecyclerListView.SelectionAdapter {
+                     }
+                 }
+                 reqId = 0;
++                if (loadNextPage) {
++                    searchMessagesInternal(query, searchId);
++                }
+             };
+             if (dialogIdsToGetMaxRead.isEmpty()) {
+                 AndroidUtilities.runOnUIThread(done);
+@@ -795,7 +822,7 @@ public class DialogsSearchAdapter extends RecyclerListView.SelectionAdapter {
+                     for (int a = 0; a < chats.size(); a++) {
+                         TLGen_Chat chat = chats.get(a);
+                         long did = -chat.id;
+-                        if (chat.migrated_to != null) {
++                        if (chat.migrated_to != null || NoChannels.isBlocked(chat)) {
+                             RecentSearchObject recentSearchObject = hashMap.get(did);
+                             hashMap.remove(did);
+                             if (recentSearchObject != null) {
+@@ -1149,7 +1176,7 @@ public class DialogsSearchAdapter extends RecyclerListView.SelectionAdapter {
+                         final TLGen_contacts_SponsoredPeers_sponsoredPeers r = (TLGen_contacts_SponsoredPeers_sponsoredPeers) res;
+                         MessagesController.getInstance(currentAccount).putUsers(r.users, true);
+                         MessagesController.getInstance(currentAccount).putChats(r.chats, true);
+-                        sponsoredPeers.addAll(r.peers);
++                        sponsoredPeers.addAll(NoChannels.filterSponsored(currentAccount, r.peers));
+                         notifyDataSetChanged();
+                     }
+                 }));
+@@ -2111,6 +2138,7 @@ public class DialogsSearchAdapter extends RecyclerListView.SelectionAdapter {
+                                 onClick = () -> {
+                                     ItemOptions o = ItemOptions.makeOptions(dialogsActivity, cell);
+                                     for (Filter f : Filter.values()) {
++                                        if (f == Filter.Channels) continue; // [NO-CHANNELS]
+                                         final boolean isCurrent = f.flags == currentMessagesFilter.flags;
+                                         o.addChecked(isCurrent, LocaleController.getString(f.strResId), () -> {
+                                             if (isCurrent) return;
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Adapters/SearchAdapterHelper.java b/TMessagesProj/src/main/java/org/telegram/ui/Adapters/SearchAdapterHelper.java
+index 84e6156..930c41e 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Adapters/SearchAdapterHelper.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Adapters/SearchAdapterHelper.java
+@@ -22,6 +22,7 @@ import org.telegram.messenger.FileLog;
+ import org.telegram.messenger.MessageObject;
+ import org.telegram.messenger.MessagesController;
+ import org.telegram.messenger.MessagesStorage;
++import org.telegram.messenger.NoChannels;
+ import org.telegram.messenger.UserConfig;
+ import org.telegram.tgnet.ConnectionsManager;
+ import org.telegram.tgnet.RequestDelegate;
+@@ -225,7 +226,7 @@ public class SearchAdapterHelper {
+                                         chat = chatsMap.get(peer.channel_id);
+                                     }
+                                     if (chat != null) {
+-                                        if (!allowChats || canAddGroupsOnly && !ChatObject.canAddBotsToChat(chat) || !allowGlobalResults && ChatObject.isNotInChat(chat) || !filter(chat)) {
++                                        if (NoChannels.isBlocked(chat) || !allowChats || canAddGroupsOnly && !ChatObject.canAddBotsToChat(chat) || !allowGlobalResults && ChatObject.isNotInChat(chat) || !filter(chat)) {
+                                             continue;
+                                         }
+                                         globalSearch.add(chat);
+@@ -252,7 +253,7 @@ public class SearchAdapterHelper {
+                                         chat = chatsMap.get(peer.channel_id);
+                                     }
+                                     if (chat != null) {
+-                                        if (!allowChats || canAddGroupsOnly && !ChatObject.canAddBotsToChat(chat) || -chat.id == exceptDialogId || !filter(chat)) {
++                                        if (NoChannels.isBlocked(chat) || !allowChats || canAddGroupsOnly && !ChatObject.canAddBotsToChat(chat) || -chat.id == exceptDialogId || !filter(chat)) {
+                                             continue;
+                                         }
+                                         localServerSearch.add(chat);
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/ChannelCreateActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/ChannelCreateActivity.java
+index 1fa96cb..d0ef812 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/ChannelCreateActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/ChannelCreateActivity.java
+@@ -49,6 +49,7 @@ import org.telegram.messenger.FileLog;
+ import org.telegram.messenger.ImageLocation;
+ import org.telegram.messenger.LocaleController;
+ import org.telegram.messenger.MessagesController;
++import org.telegram.messenger.NoChannels;
+ import org.telegram.messenger.NotificationCenter;
+ import org.telegram.messenger.R;
+ import org.telegram.messenger.Utilities;
+@@ -188,6 +189,10 @@ public class ChannelCreateActivity extends BaseFragment implements NotificationC
+ 
+     @Override
+     public boolean onFragmentCreate() {
++        if (currentStep == 0) { // [NO-CHANNELS] a new channel; the other steps set up groups too
++            NoChannels.showNotice();
++            return false;
++        }
+         NotificationCenter.getInstance(currentAccount).addWeakObserver(this, NotificationCenter.chatDidCreated);
+         NotificationCenter.getInstance(currentAccount).addWeakObserver(this, NotificationCenter.chatDidFailCreate);
+         if (currentStep == 1) {
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java
+index 0d708c5..d5d221c 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/ChatActivity.java
+@@ -182,6 +182,7 @@ import org.telegram.messenger.MessagePreviewParams;
+ import org.telegram.messenger.MessageSuggestionParams;
+ import org.telegram.messenger.MessagesController;
+ import org.telegram.messenger.MessagesStorage;
++import org.telegram.messenger.NoChannels;
+ import org.telegram.messenger.NotificationCenter;
+ import org.telegram.messenger.NotificationsController;
+ import org.telegram.messenger.R;
+@@ -2781,6 +2782,10 @@ public class ChatActivity extends BaseFragment implements
+                     return false;
+                 }
+             }
++            if (NoChannels.isBlocked(currentChat)) {
++                NoChannels.showNotice();
++                return false;
++            }
+             if (ChatObject.isMonoForum(currentChat)) {
+                 chatMode = MODE_SUGGESTIONS;
+                 isSubscriberSuggestions = !ChatObject.canManageMonoForum(currentAccount, currentChat);
+@@ -7817,7 +7822,7 @@ public class ChatActivity extends BaseFragment implements
+             searchViewPager.setAdapter(new ViewPagerFixed.Adapter() {
+                 @Override
+                 public int getItemCount() {
+-                    return 3;
++                    return 2; // [NO-CHANNELS] This Chat and My Messages, without Public Posts
+                 }
+ 
+                 @Override
+@@ -37328,7 +37333,7 @@ public class ChatActivity extends BaseFragment implements
+             searchUserButton.setVisibility(View.GONE);
+         }
+         if (channelHashtags || forcePublic || ChatObject.isChannelAndNotMegaGroup(currentChat) && ChatObject.isPublic(currentChat) && searchingHashtag != null) {
+-            defaultSearchPage = 2;
++            defaultSearchPage = SEARCH_MY_MESSAGES;
+         } else {
+             defaultSearchPage = 0;
+         }
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/SearchViewPager.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/SearchViewPager.java
+index 52bf0bb..77e7b17 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Components/SearchViewPager.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Components/SearchViewPager.java
+@@ -38,6 +38,7 @@ import org.telegram.messenger.DialogObject;
+ import org.telegram.messenger.LocaleController;
+ import org.telegram.messenger.MessageObject;
+ import org.telegram.messenger.MessagesController;
++import org.telegram.messenger.NoChannels;
+ import org.telegram.messenger.NotificationCenter;
+ import org.telegram.messenger.R;
+ import org.telegram.messenger.SendMessagesHelper;
+@@ -1458,7 +1459,12 @@ public class SearchViewPager extends ViewPagerFixed implements FilteredSearchVie
+     }
+ 
+     public void showDownloads() {
+-        setPosition((expandedPublicPosts ? 1 : 0) + 5);
++        for (int i = 0; i < viewPagerAdapter.items.size(); i++) {
++            if (viewPagerAdapter.items.get(i).type == ViewPagerAdapter.DOWNLOADS_TYPE) {
++                setPosition(i);
++                return;
++            }
++        }
+     }
+ 
+     public int getPositionForType(int initialSearchType) {
+@@ -1534,12 +1540,8 @@ public class SearchViewPager extends ViewPagerFixed implements FilteredSearchVie
+                 return;
+             }
+ 
+-            if (expandedPublicPosts) {
+-                items.add(new Item(PUBLIC_POSTS_TYPE));
+-            }
+-            items.add(new Item(CHANNELS_TYPE));
++            // [NO-CHANNELS] no Channels, Public Posts and Posts tabs
+             items.add(new Item(BOTS_TYPE));
+-            items.add(new Item(POSTS_TYPE));
+             if (!showOnlyDialogsAdapter) {
+                 Item item = new Item(FILTER_TYPE);
+                 item.filterIndex = 0;
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/ShareAlert.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/ShareAlert.java
+index 6ce9304..789ca29 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Components/ShareAlert.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Components/ShareAlert.java
+@@ -81,6 +81,7 @@ import org.telegram.messenger.MediaDataController;
+ import org.telegram.messenger.MessageObject;
+ import org.telegram.messenger.MessagesController;
+ import org.telegram.messenger.MessagesStorage;
++import org.telegram.messenger.NoChannels;
+ import org.telegram.messenger.NotificationCenter;
+ import org.telegram.messenger.R;
+ import org.telegram.messenger.SendMessagesHelper;
+@@ -2917,7 +2918,7 @@ public class ShareAlert extends BottomSheet implements NotificationCenter.Notifi
+                         dialogsMap.put(dialog.id, dialog);
+                     } else {
+                         TLGen_Chat chat = MessagesController.getInstance(currentAccount).getChat(-dialog.id);
+-                        if (!(chat == null || ChatObject.isNotInChat(chat) || chat.gigagroup && !ChatObject.hasAdminRights(chat) || ChatObject.isChannel(chat) && !chat.creator && (chat.admin_rights == null || !chat.admin_rights.post_messages) && !chat.megagroup)) {
++                        if (!(chat == null || NoChannels.isBlocked(chat) || ChatObject.isNotInChat(chat) || chat.gigagroup && !ChatObject.hasAdminRights(chat) || ChatObject.isChannel(chat) && !chat.creator && (chat.admin_rights == null || !chat.admin_rights.post_messages) && !chat.megagroup)) {
+                             if (dialog.folder_id == 1) {
+                                 archivedDialogs.add(dialog);
+                             } else {
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Components/quickforward/QuickShareSelectorOverlayLayout.java b/TMessagesProj/src/main/java/org/telegram/ui/Components/quickforward/QuickShareSelectorOverlayLayout.java
+index 5cf71c9..86e9b12 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Components/quickforward/QuickShareSelectorOverlayLayout.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Components/quickforward/QuickShareSelectorOverlayLayout.java
+@@ -13,6 +13,7 @@ import org.telegram.messenger.DialogObject;
+ import org.telegram.messenger.MediaDataController;
+ import org.telegram.messenger.MessageObject;
+ import org.telegram.messenger.MessagesController;
++import org.telegram.messenger.NoChannels;
+ import org.telegram.messenger.UserConfig;
+ import org.telegram.messenger.UserObject;
+ import org.telegram.tlgen.*;
+@@ -190,7 +191,7 @@ public class QuickShareSelectorOverlayLayout extends View {
+                     }
+                 } else {
+                     TLGen_Chat chat = MessagesController.getInstance(currentAccount).getChat(-dialog.id);
+-                    if (!(chat == null || chat.forum || ChatObject.isNotInChat(chat) || chat.gigagroup && !ChatObject.hasAdminRights(chat) || ChatObject.isChannel(chat) && !chat.creator && (chat.admin_rights == null || !chat.admin_rights.post_messages) && !chat.megagroup)) {
++                    if (!(chat == null || NoChannels.isBlocked(chat) || chat.forum || ChatObject.isNotInChat(chat) || chat.gigagroup && !ChatObject.hasAdminRights(chat) || ChatObject.isChannel(chat) && !chat.creator && (chat.admin_rights == null || !chat.admin_rights.post_messages) && !chat.megagroup)) {
+                         if (dialog.folder_id == 1) {
+                             archivedDialogs.add(dialog.id);
+                         } else {
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/ContactsActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/ContactsActivity.java
+index d633c74..90db82f 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/ContactsActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/ContactsActivity.java
+@@ -59,6 +59,7 @@ import org.telegram.messenger.FileLog;
+ import org.telegram.messenger.LocaleController;
+ import org.telegram.messenger.MessagesController;
+ import org.telegram.messenger.MessagesStorage;
++import org.telegram.messenger.NoChannels;
+ import org.telegram.messenger.NotificationCenter;
+ import org.telegram.messenger.R;
+ import org.telegram.messenger.SecretChatHelper;
+@@ -578,6 +579,10 @@ public class ContactsActivity extends BaseFragment implements FactorAnimator.Tar
+                                 AccountFrozenAlert.show(currentAccount);
+                                 return;
+                             }
++                            if (NoChannels.CREATION_DISABLED) {
++                                NoChannels.showNotice();
++                                return;
++                            }
+                             SharedPreferences preferences = MessagesController.getGlobalMainSettings();
+                             if (!BuildVars.DEBUG_VERSION && preferences.getBoolean("channel_intro", false)) {
+                                 Bundle args = new Bundle();
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/FilteredSearchView.java b/TMessagesProj/src/main/java/org/telegram/ui/FilteredSearchView.java
+index 0d05f43..0b41229 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/FilteredSearchView.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/FilteredSearchView.java
+@@ -46,6 +46,7 @@ import org.telegram.messenger.MediaController;
+ import org.telegram.messenger.MessageObject;
+ import org.telegram.messenger.MessagesController;
+ import org.telegram.messenger.MessagesStorage;
++import org.telegram.messenger.NoChannels;
+ import org.telegram.messenger.NotificationCenter;
+ import org.telegram.messenger.R;
+ import org.telegram.messenger.UserConfig;
+@@ -118,6 +119,10 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable,
+ 
+     private int columnsCount = 3;
+     private int nextSearchRate;
++    // [NO-CHANNELS] what the server returned, shown or not: the next page starts after it
++    private TLRPC.Message lastServerMessage;
++    private int serverMessagesCount;
++    private int emptyPagesInRow;
+     String lastMessagesSearchString;
+     String lastSearchFilterQueryString;
+ 
+@@ -675,11 +680,10 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable,
+                 if (maxDate > 0) {
+                     req.max_date = (int) (maxDate / 1000);
+                 }
+-                if (filterAndQueryIsSame && finalQuery.equals(lastMessagesSearchString) && !messages.isEmpty()) {
+-                    MessageObject lastMessage = messages.get(messages.size() - 1);
+-                    req.offset_id = lastMessage.getId();
++                if (filterAndQueryIsSame && finalQuery.equals(lastMessagesSearchString) && lastServerMessage != null) {
++                    req.offset_id = lastServerMessage.id;
+                     req.offset_rate = nextSearchRate;
+-                    long id = MessageObject.getPeerId(lastMessage.messageOwner.peer_id);
++                    long id = MessageObject.getPeerId(lastServerMessage.peer_id);
+                     req.offset_peer = MessagesController.getInstance(currentAccount).getInputPeer(id);
+                 } else {
+                     req.offset_rate = 0;
+@@ -734,12 +738,24 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable,
+                         messagesById.clear();
+                         sections.clear();
+                         sectionArrays.clear();
++                        serverMessagesCount = 0;
++                        emptyPagesInRow = 0;
++                        lastServerMessage = null;
++                    }
++                    if (!res.messages.isEmpty()) {
++                        lastServerMessage = res.messages.get(res.messages.size() - 1);
++                        serverMessagesCount += res.messages.size();
+                     }
+                     totalCount = res.count;
+                     currentDataQuery = finalQuery;
++                    boolean pageHasMessages = false;
+                     int n = messageObjects.size();
+                     for (int i = 0; i < n; i++) {
+                         MessageObject messageObject = messageObjects.get(i);
++                        if (NoChannels.isBlocked(currentAccount, messageObject.messageOwner, res.chats)) {
++                            continue;
++                        }
++                        pageHasMessages = true;
+                         ArrayList<MessageObject> messageObjectsByDate = sectionArrays.get(messageObject.monthKey);
+                         if (messageObjectsByDate == null) {
+                             messageObjectsByDate = new ArrayList<>();
+@@ -757,7 +773,22 @@ public class FilteredSearchView extends FrameLayout implements Theme.Colorable,
+                     if (messages.size() > totalCount) {
+                         totalCount = messages.size();
+                     }
+-                    endReached = messages.size() >= totalCount;
++                    endReached = serverMessagesCount >= totalCount || res.messages.isEmpty();
++                    if (pageHasMessages) {
++                        emptyPagesInRow = 0;
++                    } else if (!endReached) {
++                        if (++emptyPagesInRow < NoChannels.MAX_EMPTY_PAGES) {
++                            if (messages.isEmpty()) {
++                                emptyView.showProgress(true, false);
++                            }
++                            search(currentSearchDialogId, currentSearchCommunityId, currentSearchMinDate, currentSearchMaxDate, this.currentSearchFilter, currentIncludeFolder, lastMessagesSearchString, false);
++                            return;
++                        }
++                        endReached = true;
++                    }
++                    if (endReached) {
++                        totalCount = messages.size();
++                    }
+ 
+                     if (messages.isEmpty()) {
+                         if (currentSearchFilter != null) {
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java
+index 27edf08..af707b4 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/LaunchActivity.java
+@@ -131,6 +131,7 @@ import org.telegram.messenger.MediaDataController;
+ import org.telegram.messenger.MessageObject;
+ import org.telegram.messenger.MessagesController;
+ import org.telegram.messenger.MessagesStorage;
++import org.telegram.messenger.NoChannels;
+ import org.telegram.messenger.NotificationCenter;
+ import org.telegram.messenger.NotificationsController;
+ import org.telegram.messenger.OpenAttachedMenuBotReceiver;
+@@ -5184,7 +5185,9 @@ public class LaunchActivity extends BasePermissionsActivity implements INavigati
+                         boolean hideProgressDialog = true;
+                         if (error == null && actionBarLayout != null) {
+                             TLGen_ChatInvite invite = (TLGen_ChatInvite) response;
+-                            if (invite.chat != null && (!ChatObject.isLeftFromChat(invite.chat) || !invite.chat.kicked && (ChatObject.isPublic(invite.chat) || invite instanceof TLGen_ChatInvite_chatInvitePeek || invite.chat.has_geo))) {
++                            if (NoChannels.isBlocked(invite)) {
++                                NoChannels.showNotice();
++                            } else if (invite.chat != null && (!ChatObject.isLeftFromChat(invite.chat) || !invite.chat.kicked && (ChatObject.isPublic(invite.chat) || invite instanceof TLGen_ChatInvite_chatInvitePeek || invite.chat.has_geo))) {
+                                 MessagesController.getInstance(intentAccount).putChat(invite.chat, false);
+                                 ArrayList<TLGen_Chat> chats = new ArrayList<>();
+                                 chats.add(invite.chat);
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/LinkManager.java b/TMessagesProj/src/main/java/org/telegram/ui/LinkManager.java
+index 06750c8..fc75ed7 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/LinkManager.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/LinkManager.java
+@@ -21,6 +21,7 @@ import org.telegram.messenger.LiteMode;
+ import org.telegram.messenger.LocaleController;
+ import org.telegram.messenger.MediaDataController;
+ import org.telegram.messenger.MessagesController;
++import org.telegram.messenger.NoChannels;
+ import org.telegram.messenger.NotificationsController;
+ import org.telegram.messenger.R;
+ import org.telegram.messenger.SharedConfig;
+@@ -243,6 +244,10 @@ public class LinkManager {
+                 return true;
+             }
+             if ("channel".equalsIgnoreCase(second)) {
++                if (NoChannels.CREATION_DISABLED) {
++                    NoChannels.showNotice();
++                    return true;
++                }
+                 SharedPreferences preferences = MessagesController.getGlobalMainSettings();
+                 if (!BuildVars.DEBUG_VERSION && preferences.getBoolean("channel_intro", false)) {
+                     Bundle args = new Bundle();
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java b/TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java
+index a39aab9..e111dc7 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java
+@@ -160,6 +160,7 @@ import org.telegram.messenger.MediaDataController;
+ import org.telegram.messenger.MessageObject;
+ import org.telegram.messenger.MessagesController;
+ import org.telegram.messenger.MessagesStorage;
++import org.telegram.messenger.NoChannels;
+ import org.telegram.messenger.NotificationCenter;
+ import org.telegram.messenger.NotificationsController;
+ import org.telegram.messenger.R;
+@@ -2274,6 +2275,10 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
+                     return false;
+                 }
+             }
++            if (NoChannels.isBlocked(currentChat)) {
++                NoChannels.showNotice();
++                return false;
++            }
+             if (flagSecure != null) {
+                 flagSecure.invalidate();
+             }
+@@ -11465,7 +11470,7 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
+ 
+                 if (userInfo != null && (userInfo.flags2 & 64) != 0 && (profileChannelMessageFetcher == null || !profileChannelMessageFetcher.loaded || !profileChannelMessageFetcher.messageObjects.isEmpty())) {
+                     final TLGen_Chat channel = getMessagesController().getChat(userInfo.personal_channel_id);
+-                    if (channel != null && (ChatObject.isPublic(channel) || !ChatObject.isNotInChat(channel))) {
++                    if (channel != null && !NoChannels.isBlocked(channel) && (ChatObject.isPublic(channel) || !ChatObject.isNotInChat(channel))) {
+                         channelRow = rowCount++;
+                         channelDividerRow = rowCount++;
+                     }
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Stories/StoriesController.java b/TMessagesProj/src/main/java/org/telegram/ui/Stories/StoriesController.java
+index 26b6207..a75069f 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Stories/StoriesController.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Stories/StoriesController.java
+@@ -33,6 +33,7 @@ import org.telegram.messenger.MediaDataController;
+ import org.telegram.messenger.MessageObject;
+ import org.telegram.messenger.MessagesController;
+ import org.telegram.messenger.MessagesStorage;
++import org.telegram.messenger.NoChannels;
+ import org.telegram.messenger.NotificationCenter;
+ import org.telegram.messenger.NotificationsController;
+ import org.telegram.messenger.R;
+@@ -501,7 +502,7 @@ public class StoriesController {
+                     }
+                 } else {
+                     TLGen_Chat chat = MessagesController.getInstance(currentAccount).getChat(-dialogId);
+-                    if (chat == null) {
++                    if (chat == null || NoChannels.isBlocked(chat)) {
+                         continue;
+                     }
+                     if (chat.stories_hidden) {
+@@ -851,6 +852,9 @@ public class StoriesController {
+             FileLog.d("StoriesController can't update story dialogId == 0");
+             return;
+         }
++        if (NoChannels.isBlocked(currentAccount, dialogId)) {
++            return;
++        }
+         TLGen_User user = null;
+         if (dialogId > 0) {
+             user = MessagesController.getInstance(currentAccount).getUser(dialogId);
+diff --git a/TMessagesProj/src/main/java/org/telegram/ui/Stories/StoryViewer.java b/TMessagesProj/src/main/java/org/telegram/ui/Stories/StoryViewer.java
+index 6d5429e..c7b4cc2 100644
+--- a/TMessagesProj/src/main/java/org/telegram/ui/Stories/StoryViewer.java
++++ b/TMessagesProj/src/main/java/org/telegram/ui/Stories/StoryViewer.java
+@@ -63,6 +63,7 @@ import org.telegram.messenger.FileStreamLoadOperation;
+ import org.telegram.messenger.ImageReceiver;
+ import org.telegram.messenger.MessageObject;
+ import org.telegram.messenger.MessagesController;
++import org.telegram.messenger.NoChannels;
+ import org.telegram.messenger.NotificationCenter;
+ import org.telegram.messenger.R;
+ import org.telegram.messenger.SharedConfig;
+@@ -381,6 +382,11 @@ public class StoryViewer implements NotificationCenter.NotificationCenterDelegat
+             doOnAnimationReadyRunnables.clear();
+             return;
+         }
++        if (storyItem != null && NoChannels.isBlocked(account, storyItem.dialogId) || peerIds != null && position >= 0 && position < peerIds.size() && NoChannels.isBlocked(account, peerIds.get(position))) {
++            NoChannels.showNotice();
++            doOnAnimationReadyRunnables.clear();
++            return;
++        }
+         setSpeed(1f);
+         ATTACH_TO_FRAGMENT = !AndroidUtilities.isTablet() && !fromBottomSheet;
+         USE_SURFACE_VIEW = SharedConfig.useSurfaceInStories && ATTACH_TO_FRAGMENT;
