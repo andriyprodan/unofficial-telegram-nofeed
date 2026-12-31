@@ -2,6 +2,11 @@ name: Зібрати APK
 
 on:
   workflow_dispatch:
+    inputs:
+      check_only:
+        description: Лише перевірити, що код збирається (без секретів і без APK)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -17,6 +22,7 @@ jobs:
     timeout-minutes: 355
     steps:
       - name: Перевірити секрети
+        if: ${{ !inputs.check_only }}
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -61,7 +67,15 @@ jobs:
           git -C telegram apply --verbose ../patches/no-channels.patch
           cp -R overlay/. telegram/
 
+      - name: Підставити тимчасові ключі для перевірки
+        if: ${{ inputs.check_only }}
+        run: |
+          keytool -genkeypair -keystore /tmp/check.keystore -alias nofeed -keyalg RSA -keysize 2048 -validity 1 -dname "CN=Check" -storepass check_only -keypass check_only
+          TG_API_ID=1 TG_API_HASH=00000000000000000000000000000000 KEYSTORE_PASSWORD=check_only \
+            KEYSTORE_BASE64="$(base64 -w0 /tmp/check.keystore)" python3 configure.py telegram
+
       - name: Підставити назву, ключі й підпис
+        if: ${{ !inputs.check_only }}
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
@@ -69,13 +83,14 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
         run: python3 configure.py telegram
 
-      - uses: actions/cache@v6
+      - uses: actions/cache/restore@v6
         with:
           path: ~/.cache/ccache
           key: ccache-${{ github.run_id }}
           restore-keys: ccache-
 
       - name: Зібрати
+        id: build
         working-directory: telegram
         env:
           CMAKE_C_COMPILER_LAUNCHER: ccache
@@ -85,6 +100,13 @@ jobs:
           chmod +x gradlew
           ./gradlew --no-daemon --stacktrace :TMessagesProj_App:assembleAfatRelease
 
+      # Зберігаємо навіть після помилки, щоб наступна спроба не компілювала все заново
+      - uses: actions/cache/save@v6
+        if: always() && steps.build.outcome != 'skipped'
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ github.run_id }}
+
       - name: Перевірити підпис
         run: |
           apk=$(find telegram/TMessagesProj_App/build/outputs/apk -name '*.apk' | head -1)
@@ -92,6 +114,7 @@ jobs:
           mkdir out && cp "$apk" out/nofeed.apk && ls -lh out
 
       - uses: actions/upload-artifact@v7
+        if: ${{ !inputs.check_only }}
         with:
           name: nofeed-apk
           path: out/nofeed.apk
