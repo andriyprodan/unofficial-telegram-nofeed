@@ -116,6 +116,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: ${{ !inputs.check_only }}
         with:
-          name: nofeed-apk
           path: out/nofeed.apk
+          archive: false # одразу nofeed.apk, а не zip
+          if-no-files-found: error
           retention-days: 14
