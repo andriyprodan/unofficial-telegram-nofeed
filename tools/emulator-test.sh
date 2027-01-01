@@ -5,10 +5,12 @@ apk=$1
 failed=0
 
 state() { # назва перевірки, чи обов'язкова
-  local pid fg
+  local pid dump fg kind
   pid=$(adb shell pidof "$PKG" | tr -d '\r')
-  fg=$(adb shell dumpsys activity services "$PKG/org.telegram.messenger.NotificationsService" | tr -d '\r' | grep -oE 'isForeground=(true|false)|types=0x[0-9a-fA-F]+' | sort -u | tr '\n' ' ')
-  echo "[$1] процес: ${pid:-немає}; служба: ${fg:-не працює}"
+  dump=$(adb shell dumpsys activity services "$PKG/org.telegram.messenger.NotificationsService" | tr -d '\r')
+  fg=$(grep -oE 'isForeground=(true|false)|types=0x[0-9a-fA-F]+' <<< "$dump" | sort -u | tr '\n' ' ')
+  if ! grep -q 'ServiceRecord{' <<< "$dump"; then kind="зупинена"; elif [[ "$fg" == *isForeground=true* ]]; then kind="foreground"; else kind="звичайна фонова"; fi
+  echo "[$1] процес: ${pid:-немає}, стан $(adb shell cat /proc/${pid:-0}/oom_score_adj 2> /dev/null | tr -d '\r'); служба: $kind $fg"
   if [[ "$fg" != *isForeground=true* ]]; then echo "::error::$1: фонова служба не тримається"; failed=1; fi
 }
 
