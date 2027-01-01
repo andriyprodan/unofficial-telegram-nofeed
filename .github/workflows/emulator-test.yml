@@ -1,0 +1,50 @@
+name: Перевірити фон на емуляторі
+
+# Бере APK із вказаної збірки й дивиться, чи живе з'єднання, коли застосунок згорнуто і після перезавантаження.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Номер збірки (з адреси сторінки, .../actions/runs/НОМЕР)
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  PKG: ua.nofeed.app
+  IMAGE: system-images;android-35;google_apis;x86_64
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Завантажити APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts" --jq '.artifacts[] | select(.name | startswith("nofeed")) | .id' | head -1)
+          test -n "$id" || { echo "::error::У збірці $RUN_ID немає APK"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > download
+          if unzip -l download | grep -q AndroidManifest.xml; then mv download nofeed.apk; else unzip -o download nofeed.apk; fi
+          ls -lh nofeed.apk
+
+      - name: Запустити емулятор
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          SDK="$ANDROID_HOME/cmdline-tools/latest/bin"
+          yes | "$SDK/sdkmanager" --licenses > /dev/null || true
+          "$SDK/sdkmanager" platform-tools emulator "$IMAGE" > /dev/null
+          echo no | "$SDK/avdmanager" create avd -n test -k "$IMAGE" -d pixel_6 --force
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          nohup "$ANDROID_HOME/emulator/emulator" -avd test -no-window -no-audio -no-boot-anim -no-snapshot -memory 4096 -gpu swiftshader_indirect > emulator.log 2>&1 &
+          timeout 400 "$ANDROID_HOME/platform-tools/adb" wait-for-device shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done'
+
+      - name: Перевірити
+        run: bash tools/emulator-test.sh nofeed.apk
